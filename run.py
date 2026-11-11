@@ -971,25 +971,16 @@ def deid() -> None:
 
 
 def requires_deid(session: SessionListOutput, deid_project: ProjectOutput) -> bool:
-    """Check a session (`wbhi/pre-deid`) and verify all files are present in the `wbhi/deid` project."""
+    """Check a session (`wbhi/pre-deid`) and verify all its acquisitions are present in
+    the `wbhi/deid` session with the same uid. If so, tags the deid session as
+    deid-verified, since wbhi-bids only processes verified sessions."""
     if 'deid' in session.tags:
         log.debug('Session %s already tagged as deid, skipping', session.id)
         return False
-    sub_label = client.get_subject(session.parents.subject).label.replace(',', r'\,')
-    dst_subject = deid_project.subjects.find_first(f'label="{sub_label}"')
-    if not dst_subject:
-        log.info('No subject %s found in deid project', sub_label)
-        return True
-    session_label = session.label.replace(',', r'\,')
-    dst_session = dst_subject.sessions.find_first(f'label="{session_label}"')
+    sub_label = session.subject.label
+    dst_session = deid_project.sessions.find_first(f'uid="{session.uid}"')
     if not dst_session:
-        # Failing case, may need to be recopied?
-        # No session MAC^Standard Protocols: PPG\,ADRC\,BRANCH\,ETC found for subject C36M0D in deid project
-        log.info(
-            'No session %s found for subject %s in deid project',
-            session_label,
-            sub_label,
-        )
+        log.info('No session %s found for subject %s in deid project', session.label, sub_label)
         return True
     src_acqs = set(acq.label for acq in session.acquisitions())
     dst_acqs = set(acq.label for acq in dst_session.acquisitions())
@@ -997,11 +988,12 @@ def requires_deid(session: SessionListOutput, deid_project: ProjectOutput) -> bo
         log.info(
             'Acquisitions do not match for subject %s session %s',
             sub_label,
-            session_label,
+            session.label,
         )
         return True
     # Tag to speed up future runs
     add_tag_wrapper(session, 'deid')
+    add_tag_wrapper(dst_session, 'deid-verified')
     log.info('Tagging and skipping deid gear for %s', sub_label)
     return False
 
