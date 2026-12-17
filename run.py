@@ -224,16 +224,25 @@ def split_session(session: SessionListOutput, hdr_list: list) -> None:
         logging.error('Need to split session %s', session.id)
 
 
-def create_view_df(container, columns: list, filter=None, container_type="acquisition") -> pd.DataFrame:
+def create_view_df(
+    container,
+    columns: list,
+    filter=None,
+    container_type="acquisition",
+    filename="*.*",
+) -> pd.DataFrame:
     """Get unique labels for all acquisitions in the container.
 
     This is done using a single Data View which is more efficient than iterating through
     all acquisitions, sessions, and subjects. This prevents time-out errors in large projects.
+
+    A filename of '*.*' makes the view file-driven, so containers with no files are
+    omitted. Pass filename=None to include them.
     """
 
     builder = flywheel.ViewBuilder(
         container=container_type,
-        filename='*.*',
+        filename=filename,
         match='all',
         filter=filter,
         process_files=False,
@@ -549,7 +558,10 @@ def mv_subject(subject: SubjectOutput, dst_project: ProjectOutput, label: str) -
             label,
             dst_project.label,
         )
+        # Flywheel keys subject uniqueness on code as well as label, and code
+        # defaults to the label, so renaming only the label still collides.
         body['label'] = label
+        body['code'] = label
     subject.update(body)
 
 
@@ -1052,20 +1064,44 @@ def archive_redcap(
         import_records_wrapper(redcap_project, new_records)
 
 
-def archive_flywheel(site: str, archive_threshold: str) -> None:
+def get_archived_labels(archived_project: ProjectOutput) -> set:
+    """Returns the set of subject labels already used in wbhi/archived.
+
+    filename=None so that subjects with no files are included too. Missing a
+    label here would mean merging into the subject that already has it.
+    """
+    archived_df = create_view_df(
+        archived_project, ["subject.label"], container_type="subject", filename=None
+    )
+    if archived_df.empty:
+        return set()
+    return set(archived_df["subject.label"].dropna())
+
+
+def archive_flywheel(
+    site: str, archive_threshold: str, archived_project: ProjectOutput, taken: set
+) -> None:
     """Moves unmatched flywheel subjects to wbhi/archived if older than archive_threshold.
 
     The whole subject is moved rather than individual sessions, so a subject is
     only archived once all of its sessions are older than archive_threshold.
+
+    'taken' is the set of subject labels already in archived_project. It is
+    mutated as subjects are moved, so labels claimed by one site are visible to
+    the next.
     """
     container = client.lookup(f'{site}/Inbound data')
     columns = [
         "subject.id",
-        "subject.label",
         "session.id",
         "session.created",
     ]
-    session_df = create_view_df(container, columns, container_type="session")
+    # filename=None so that sessions with no files are included. A session
+    # hidden from this view would make the subject look fully past the
+    # threshold and get archived along with it.
+    session_df = create_view_df(
+        container, columns, container_type="session", filename=None
+    )
 
     if session_df.empty:
         return
@@ -1073,9 +1109,6 @@ def archive_flywheel(site: str, archive_threshold: str) -> None:
     session_df.loc[:, "session_created"] = pd.to_datetime(
         session_df["session.created"].str[:10]
     ).dt.to_pydatetime()
-
-    archived_project = client.lookup("wbhi/archived")
-    taken = {subject.label for subject in archived_project.subjects.iter()}
 
     for subject_id, subject_df in session_df.groupby("subject.id"):
         if (subject_df["session_created"] >= archive_threshold).any():
@@ -1094,7 +1127,6 @@ def archive_flywheel(site: str, archive_threshold: str) -> None:
         label = unique_subject_label(subject.label, taken)
         taken.add(label)
         mv_subject(subject, archived_project, label)
-
 
 
 def parse_sites(sites: str) -> list:
@@ -1144,11 +1176,17 @@ def main():
 
         site_list = parse_sites(config['sites'])
 
+        if archive:
+            # Fetched once and shared across sites, since it isn't
+            # site-specific. archive_flywheel adds to it as subjects move.
+            archived_project = client.lookup('wbhi/archived')
+            taken = get_archived_labels(archived_project)
+
         for site in site_list:
             pi_copy(site)
             redcap_match_mv(site, redcap_data, redcap_project, id_list)
             if archive:
-                archive_flywheel(site, archive_threshold)
+                archive_flywheel(site, archive_threshold, archived_project, taken)
 
         if archive:
             archive_redcap(redcap_data, redcap_project, archive_threshold)
