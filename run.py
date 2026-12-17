@@ -524,6 +524,35 @@ def delete_project(group_id: str, project_label) -> None:
             log.info('Deleted project %s', f'{group_id}/{project_label}')
 
 
+def unique_subject_label(label: str, taken: set) -> str:
+    """Returns label, or label_<n> using the lowest unused n, if label is
+    already taken in the destination project."""
+    if label not in taken:
+        return label
+    n = 1
+    while f'{label}_{n}' in taken:
+        n += 1
+    return f'{label}_{n}'
+
+
+@sham
+def mv_subject(subject: SubjectOutput, dst_project: ProjectOutput, label: str) -> None:
+    """Moves a subject, and every session under it, to another project. Renames
+    it to <label>_<n> when the label is already taken, so that it is never
+    merged into an existing subject in the destination."""
+    body = {'project': dst_project.id}
+    if label != subject.label:
+        log.info(
+            'Renaming subject %s to %s to avoid merging into the existing '
+            'subject in %s',
+            subject.label,
+            label,
+            dst_project.label,
+        )
+        body['label'] = label
+    subject.update(body)
+
+
 @sham
 def mv_session(session: SessionListOutput, dst_project: ProjectOutput) -> None:
     """Moves a session to another project."""
@@ -1024,11 +1053,15 @@ def archive_redcap(
 
 
 def archive_flywheel(site: str, archive_threshold: str) -> None:
-    """Moves unmatched flywheel sessions to wbhi/archived if older than archive_threshold."""
+    """Moves unmatched flywheel subjects to wbhi/archived if older than archive_threshold.
+
+    The whole subject is moved rather than individual sessions, so a subject is
+    only archived once all of its sessions are older than archive_threshold.
+    """
     container = client.lookup(f'{site}/Inbound data')
     columns = [
+        "subject.id",
         "subject.label",
-        "session.label",
         "session.id",
         "session.created",
     ]
@@ -1040,14 +1073,27 @@ def archive_flywheel(site: str, archive_threshold: str) -> None:
     session_df.loc[:, "session_created"] = pd.to_datetime(
         session_df["session.created"].str[:10]
     ).dt.to_pydatetime()
-    archive_df = session_df[session_df['session_created'] < archive_threshold]
 
     archived_project = client.lookup("wbhi/archived")
-    for session_id in archive_df["session.id"]:
-        log.info("Flywheel session %s remains unmatched after 90 days. Archiving." % session_id)
-        session = client.get_session(session_id)
-        add_tag_wrapper(session, "archived")
-        mv_session(session, archived_project)
+    taken = {subject.label for subject in archived_project.subjects.iter()}
+
+    for subject_id, subject_df in session_df.groupby("subject.id"):
+        if (subject_df["session_created"] >= archive_threshold).any():
+            continue
+
+        subject = client.get_subject(subject_id)
+        log.info(
+            "Flywheel subject %s remains unmatched after %d days. Archiving %d session(s).",
+            subject.label,
+            ARCHIVE_DAYS,
+            len(subject_df),
+        )
+        for session_id in subject_df["session.id"]:
+            add_tag_wrapper(client.get_session(session_id), "archived")
+
+        label = unique_subject_label(subject.label, taken)
+        taken.add(label)
+        mv_subject(subject, archived_project, label)
 
 
 
