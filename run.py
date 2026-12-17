@@ -48,6 +48,8 @@ from wbhiutils.constants import (  # noqa: E402
 log = logging.getLogger(__name__)
 
 WAIT_TIMEOUT = 3600 * 2
+# Value in the match csv's site column meaning "look in wbhi/archived"
+ARCHIVED_SITE = 'archived'
 
 
 def timedelta_from_now(in_timestamp: datetime, tz_from_utc: int = -8) -> timedelta:
@@ -830,6 +832,12 @@ def add_tag_wrapper(container, tag: str) -> None:
     container.add_tag(tag)
 
 
+@sham
+def delete_tag_wrapper(container, tag: str) -> None:
+    """Dry-run wrapper for <flywheel_container>.delete_tag()"""
+    container.delete_tag(tag)
+
+
 def long_redcap_interval_tag(
     session: SessionListOutput, hdr_fields: dict, record: dict
 ) -> None:
@@ -939,7 +947,10 @@ def manual_match(
     pre_deid_project = client.lookup('wbhi/pre-deid')
 
     for i, row in match_df.iterrows():
-        project = client.lookup(f'{row.site}/Inbound data')
+        if row.site == ARCHIVED_SITE:
+            project = client.lookup('wbhi/archived')
+        else:
+            project = client.lookup(f'{row.site}/Inbound data')
         subject = project.subjects.find_first(f'label="{row.sub_label}"')
         if not subject:
             log.error('Flywheel subject %s was not found.', row.sub_label)
@@ -969,8 +980,27 @@ def manual_match(
             log.error('Redcap record %s was not found.', row.participant_id)
             continue
 
-        wbhi_id = generate_wbhi_id([record], row.site, id_list)
+        # An archived subject has left its site project, so the site for the
+        # wbhi-id prefix comes from the redcap record instead of the csv.
+        if row.site == ARCHIVED_SITE:
+            site = REDCAP_SITE_REVERSE.get(record['site'])
+            if not site:
+                log.error(
+                    'Could not determine the site of archived subject %s from '
+                    'redcap record %s (site=%r).',
+                    row.sub_label,
+                    row.participant_id,
+                    record['site'],
+                )
+                continue
+        else:
+            site = row.site
+
+        wbhi_id = generate_wbhi_id([record], site, id_list)
         record['rid'] = wbhi_id
+        # Un-archive the record if archive_redcap archived it while unmatched.
+        if record['admin_archived'] == '1':
+            record['admin_archived'] = 0
         response = import_records_wrapper(redcap_project, [record])
         if 'error' in response:
             log.error('Redcap record %s failed to update.', row.participant_id)
@@ -979,6 +1009,10 @@ def manual_match(
         id_list.append(wbhi_id)
         for session in sessions:
             tag_session_wbhi(session)
+            # wbhi-email-gear renames 'archived' to 'archived_emailed'.
+            for tag in ('archived', 'archived_emailed'):
+                if tag in session.tags:
+                    delete_tag_wrapper(session, tag)
             mv_session(session, pre_deid_project)
 
         log.info(
@@ -1159,13 +1193,14 @@ def main():
         log.error('REDCAP_API_KEY is not set in the environment.')
         sys.exit(1)
     redcap_project = Project(REDCAP_API_URL, redcap_api_key)
-    redcap_data = export_records_wrapper(redcap_project)
-    redcap_data = [r for r in redcap_data if r['admin_archived'] != '1']
+    all_redcap_data = export_records_wrapper(redcap_project)
+    redcap_data = [r for r in all_redcap_data if r['admin_archived'] != '1']
     id_list = [r['rid'] for r in redcap_data]
 
     match_csv = gtk_context.get_input_path('match_csv')
     if match_csv:
-        manual_match(match_csv, redcap_data, redcap_project, id_list)
+        # Manual matches can target archived records, so they get the full list.
+        manual_match(match_csv, all_redcap_data, redcap_project, id_list)
     else:
         today = datetime.today()
         archive_delta = timedelta(days=ARCHIVE_DAYS)
